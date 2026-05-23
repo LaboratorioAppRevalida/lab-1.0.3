@@ -71,7 +71,8 @@ export type RealtimeEventType =
   | "IMPRESSO_LIBERADO"
   | "PEP_MARK"
   | "TIMER_PAUSE"
-  | "TIMER_RESUME";
+  | "TIMER_RESUME"
+  | "HEARTBEAT";
 
 export type RealtimeEvent = {
   id?: string;
@@ -172,8 +173,39 @@ export class RealtimeStateManager {
   private _visibilityHandler: (() => void) | null = null;
 
   private readonly _HEARTBEAT_MS = 25_000;
+
+  // ── Partner watchdog (soft-disconnect detection) ─────────────────────────────
+
+  /** Timestamp of the last heartbeat or presence event received from the partner. */
+  private _partnerLastSeen: number | null = null;
+
+  /** Periodic watchdog that evaluates partner liveness. */
+  private _watchdogInterval: number | null = null;
+
+  /** Periodic outgoing heartbeat broadcast to the partner during active sessions. */
+  private _heartbeatBroadcastInterval: number | null = null;
+
+  /**
+   * 3-state soft-disconnect phase for the partner.
+   *   connected    — all good
+   *   suspected    — 8–15 s without heartbeat; yellow banner, timer keeps running
+   *   disconnected — 15+ s without heartbeat; pause timer
+   */
+  private _partnerPhase: "connected" | "suspected" | "disconnected" = "connected";
+
+  /** Epoch-ms until which automatic watchdog-based disconnect is suppressed (anti-thrash). */
+  private _antiThrashUntil: number = 0;
+
+  private _onPartnerSuspectedCb: (() => void) | null = null;
+  private _onPartnerSuspectedResolvedCb: (() => void) | null = null;
+
   private readonly _RECONNECT_BASE_MS = 2_000;
   private readonly _RECONNECT_MAX_MS = 60_000;
+  private readonly _WATCHDOG_INTERVAL_MS = 2_000;
+  private readonly _HEARTBEAT_BROADCAST_MS = 5_000;
+  private readonly _SUSPECTED_THRESHOLD_MS = 8_000;
+  private readonly _DISCONNECTED_THRESHOLD_MS = 15_000;
+  private readonly _ANTI_THRASH_MS = 10_000;
 
   /**
    * Rastreia se o canal de presença já conectou ao menos uma vez.
@@ -257,6 +289,7 @@ export class RealtimeStateManager {
     this._cancelPartnerDisconnectDebounce();
     this._partnerKnownDisconnected = false;
     this._stopHeartbeat();
+    this._stopPartnerWatchdog();
     this._cancelReconnect();
     this._removeVisibilityHandler();
     if (this._presenceChannel) {
@@ -301,7 +334,13 @@ export class RealtimeStateManager {
 
     ch
       .on("presence", { event: "sync" }, () => {
-        this._notify({ onlineUsers: extract() });
+        const users = extract();
+        this._notify({ onlineUsers: users });
+        // Refresh partner last-seen if they appear in the sync snapshot
+        const pid = this._state.session.partnerId;
+        if (pid && users.some((u) => u.user_id === pid)) {
+          this._refreshPartnerSeen(pid);
+        }
       })
       .on("presence", { event: "join" }, ({ newPresences }) => {
         const incoming = (newPresences as unknown as OnlinePresenceUser[]).filter(
@@ -311,18 +350,15 @@ export class RealtimeStateManager {
         incoming.forEach((u) => map.set(u.user_id, u));
         this._notify({ onlineUsers: Array.from(map.values()) });
 
-        // Partner reconnect / debounce logic
+        // Partner reconnect — let _refreshPartnerSeen handle all state transitions
         const partnerId = this._state.session.partnerId;
         if (partnerId && incoming.some((p) => p.user_id === partnerId)) {
           if (this._partnerDisconnectTimer !== null) {
-            // Partner came back within the debounce window — transient leave/join
-            // (e.g. from a track() call). Cancel the timer; never notify disconnect.
+            // Transient leave/join (e.g. track() call) — cancel debounce immediately
             this._cancelPartnerDisconnectDebounce();
-          } else if (this._partnerKnownDisconnected) {
-            // Partner was genuinely disconnected and is now back.
-            this._partnerKnownDisconnected = false;
-            this._onPartnerReconnectedCb?.();
           }
+          // Always refresh; _refreshPartnerSeen decides whether to fire reconnect cb
+          this._refreshPartnerSeen(partnerId);
         }
       })
       .on("presence", { event: "leave" }, ({ leftPresences }) => {
@@ -336,13 +372,20 @@ export class RealtimeStateManager {
         // Partner disconnect debounce — wait 6 s before treating as a real disconnect.
         // Supabase fires leave+join in quick succession when track() is called or
         // when the channel resubscribes; the debounce filters those out.
+        // The watchdog also fires disconnect at 15 s; whichever comes first wins
+        // (TrainingContext guards against double-fire with partnerDisconnectedRef).
         const partnerId = this._state.session.partnerId;
         if (partnerId && left.has(partnerId)) {
           if (this._partnerDisconnectTimer === null && !this._partnerKnownDisconnected) {
             this._partnerDisconnectTimer = window.setTimeout(() => {
               this._partnerDisconnectTimer = null;
-              this._partnerKnownDisconnected = true;
-              this._onPartnerDisconnectedCb?.();
+              if (!this._partnerKnownDisconnected) {
+                this._partnerKnownDisconnected = true;
+                if (this._partnerPhase !== "disconnected") {
+                  this._partnerPhase = "disconnected";
+                }
+                this._onPartnerDisconnectedCb?.();
+              }
             }, 6000);
           }
         }
@@ -425,6 +468,7 @@ export class RealtimeStateManager {
       case "PEP_MARK":               this._onPepMarkEvent(e); break;
       case "TIMER_PAUSE":            this._onTimerPauseEvent(e); break;
       case "TIMER_RESUME":           this._onTimerResumeEvent(e); break;
+      case "HEARTBEAT":              this._refreshPartnerSeen(e.sender_id); break;
     }
   }
 
@@ -582,9 +626,11 @@ export class RealtimeStateManager {
    * Chamado logo após matchResult ser processado no TrainingContext.
    */
   openSession(partnerId: string) {
-    // Reset disconnect tracking whenever a new session opens
+    // Reset all disconnect tracking whenever a new session opens
     this._cancelPartnerDisconnectDebounce();
     this._partnerKnownDisconnected = false;
+    this._stopPartnerWatchdog();
+    this._antiThrashUntil = 0;
     this._notify({
       session: { ...EMPTY_SESSION, partnerId },
     });
@@ -784,6 +830,8 @@ export class RealtimeStateManager {
     this._cancelPartnerDisconnectDebounce();
     this._partnerKnownDisconnected = false;
     this._matchmakingLocked = false;
+    this._stopPartnerWatchdog();
+    this._antiThrashUntil = 0;
     this._notify({
       pendingInvite: null,
       outgoingInviteTargetId: null,
@@ -875,6 +923,146 @@ export class RealtimeStateManager {
   /** Partner resumed the timer — start dead-reckoning from the provided origin. */
   onTimerResumed(cb: (startedAt: number, remaining: number) => void) {
     this._onTimerResumedCb = cb;
+  }
+
+  // ── Partner watchdog — public interface ─────────────────────────────────────
+
+  /**
+   * Start the partner heartbeat watchdog + outgoing HEARTBEAT broadcasts.
+   * Call when the station becomes "running" with a real partner.
+   */
+  startPartnerWatchdog() { this._startPartnerWatchdog(); }
+
+  /**
+   * Stop the partner heartbeat watchdog.
+   * Call when the session ends, pauses, or the partner ID changes.
+   */
+  stopPartnerWatchdog() { this._stopPartnerWatchdog(); }
+
+  /**
+   * Fired when the partner has been silent for 8–15 s (soft disconnect suspected).
+   * The timer must NOT be paused in response — only show a yellow banner.
+   */
+  onPartnerSuspected(cb: () => void) { this._onPartnerSuspectedCb = cb; }
+
+  /**
+   * Fired when the partner becomes reachable again after being in "suspected" state
+   * (but before a full disconnect was confirmed). No timer action needed.
+   */
+  onPartnerSuspectedResolved(cb: () => void) { this._onPartnerSuspectedResolvedCb = cb; }
+
+  // ── Partner watchdog — private implementation ────────────────────────────────
+
+  /**
+   * Starts the partner connectivity watchdog + outgoing heartbeat broadcast.
+   * Call when a real multiplayer session becomes "running".
+   */
+  private _startPartnerWatchdog() {
+    this._stopPartnerWatchdog();
+    this._partnerLastSeen = Date.now();
+    this._partnerPhase = "connected";
+
+    // Outgoing heartbeat to partner every 5 s so they can track our liveness too
+    this._heartbeatBroadcastInterval = window.setInterval(() => {
+      const pid = this._state.session.partnerId;
+      if (!pid || !this._userId) return;
+      this._broadcast({ type: "HEARTBEAT", target_id: pid });
+    }, this._HEARTBEAT_BROADCAST_MS);
+
+    // Watchdog polling every 2 s
+    this._watchdogInterval = window.setInterval(() => {
+      this._runWatchdog();
+    }, this._WATCHDOG_INTERVAL_MS);
+  }
+
+  private _stopPartnerWatchdog() {
+    if (this._watchdogInterval !== null) {
+      window.clearInterval(this._watchdogInterval);
+      this._watchdogInterval = null;
+    }
+    if (this._heartbeatBroadcastInterval !== null) {
+      window.clearInterval(this._heartbeatBroadcastInterval);
+      this._heartbeatBroadcastInterval = null;
+    }
+    this._partnerLastSeen = null;
+    this._partnerPhase = "connected";
+  }
+
+  /**
+   * Core watchdog logic — evaluates the gap since the last partner heartbeat.
+   *
+   *  < 8 s  → CONNECTED   (heal any degraded state)
+   *  8–15 s → SUSPECTED   (yellow banner; timer keeps running)
+   *  > 15 s → DISCONNECTED (freeze timer — only if anti-thrash window has expired)
+   */
+  private _runWatchdog() {
+    if (!this._partnerLastSeen || !this._state.session.partnerId) return;
+
+    const gap = Date.now() - this._partnerLastSeen;
+
+    if (gap < this._SUSPECTED_THRESHOLD_MS) {
+      // Partner is healthy — heal any degraded state
+      if (this._partnerPhase !== "connected") {
+        const wasDisconnected =
+          this._partnerPhase === "disconnected" && this._partnerKnownDisconnected;
+        this._partnerPhase = "connected";
+        if (wasDisconnected) {
+          this._partnerKnownDisconnected = false;
+          this._cancelPartnerDisconnectDebounce();
+          this._markAntiThrash();
+          this._onPartnerReconnectedCb?.();
+        } else {
+          // Was only suspected — clear yellow banner; no timer change
+          this._onPartnerSuspectedResolvedCb?.();
+        }
+      }
+    } else if (gap < this._DISCONNECTED_THRESHOLD_MS) {
+      // Suspected — show yellow banner; do NOT touch the timer
+      if (this._partnerPhase === "connected") {
+        this._partnerPhase = "suspected";
+        this._onPartnerSuspectedCb?.();
+      }
+    } else {
+      // Confirmed disconnect — freeze timer (anti-thrash guards rapid loops)
+      if (this._partnerPhase !== "disconnected" && !this._partnerKnownDisconnected) {
+        if (Date.now() >= this._antiThrashUntil) {
+          this._partnerPhase = "disconnected";
+          this._partnerKnownDisconnected = true;
+          this._cancelPartnerDisconnectDebounce();
+          this._markAntiThrash();
+          this._onPartnerDisconnectedCb?.();
+        }
+      }
+    }
+  }
+
+  /**
+   * Records that the partner was just seen (HEARTBEAT event or presence join/sync).
+   * Heals suspected / disconnected state if appropriate — never blocked by anti-thrash
+   * so that genuine reconnects always surface immediately.
+   */
+  private _refreshPartnerSeen(senderId?: string) {
+    const pid = this._state.session.partnerId;
+    if (!pid) return;
+    if (senderId && senderId !== pid) return;
+
+    this._partnerLastSeen = Date.now();
+
+    if (this._partnerPhase === "suspected") {
+      this._partnerPhase = "connected";
+      this._onPartnerSuspectedResolvedCb?.();
+    } else if (this._partnerPhase === "disconnected" && this._partnerKnownDisconnected) {
+      this._partnerKnownDisconnected = false;
+      this._partnerPhase = "connected";
+      this._cancelPartnerDisconnectDebounce();
+      this._markAntiThrash();
+      this._onPartnerReconnectedCb?.();
+    }
+  }
+
+  /** Stamps the anti-thrash window: next auto-disconnect is blocked for _ANTI_THRASH_MS. */
+  private _markAntiThrash() {
+    this._antiThrashUntil = Date.now() + this._ANTI_THRASH_MS;
   }
 
   // ── Heartbeat helpers ───────────────────────────────────────────────────────

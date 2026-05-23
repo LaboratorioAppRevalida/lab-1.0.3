@@ -22,6 +22,13 @@ const CFG: Record<ConnectionState, Cfg> = {
     textClass: "text-emerald-700 dark:text-emerald-300",
     bgClass: "bg-emerald-500/10",
   },
+  partner_suspected: {
+    label: "Parceiro instável",
+    dotClass: "bg-yellow-400 animate-pulse",
+    textClass: "text-yellow-700 dark:text-yellow-300",
+    bgClass: "bg-yellow-400/10",
+    spin: false,
+  },
   self_reconnecting: {
     label: "Reconectando",
     dotClass: "bg-amber-500 animate-pulse",

@@ -48,6 +48,7 @@ export type SessionStatus =
 
 export type ConnectionState =
   | "connected"
+  | "partner_suspected"
   | "partner_disconnected"
   | "self_reconnecting"
   | "restoring_session";
@@ -326,6 +327,7 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [recoveryRoute, setRecoveryRoute] = useState<string | null>(null);
   const [pausedByName, setPausedByName] = useState<string | null>(null);
+  const [partnerSuspected, setPartnerSuspected] = useState(false);
 
   // ── Refs (always current, safe in stale closures) ──
   const configRef = useRef<StationConfig | null>(null);
@@ -641,6 +643,17 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
     return () => { cancelled = true; };
   }, [userId, manager]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ── Partner watchdog lifecycle (start when running, stop otherwise) ───────
+
+  useEffect(() => {
+    if (status === "running" && isRealPartnerId(partnerId)) {
+      manager.startPartnerWatchdog();
+    } else {
+      manager.stopPartnerWatchdog();
+    }
+    return () => { manager.stopPartnerWatchdog(); };
+  }, [status, partnerId, manager]);
+
   // ── Disconnect countdown timer ─────────────────────────────────────────────
 
   useEffect(() => {
@@ -809,6 +822,8 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       if (s === "waiting" && configRef.current === null) return;
       if (partnerDisconnectedRef.current) return; // already handling
 
+      // Clear suspected banner — we're now in full disconnect
+      setPartnerSuspected(false);
       setPartnerDisconnected(true);
 
       // Compute authoritative remaining via dead-reckoning before stopping the interval
@@ -845,6 +860,19 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       }
     });
 
+    // ── Partner watchdog callbacks ──
+
+    manager.onPartnerSuspected(() => {
+      if (isRestoringSessionRef.current) return;
+      if (statusRef.current !== "running") return;
+      if (!isRealPartnerId(partnerIdRef.current)) return;
+      setPartnerSuspected(true);
+    });
+
+    manager.onPartnerSuspectedResolved(() => {
+      setPartnerSuspected(false);
+    });
+
     manager.onPartnerReconnected(() => {
       // Ignorar eventos de reconexão durante recovery
       if (isRestoringSessionRef.current) return;
@@ -853,6 +881,7 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       const s = statusRef.current;
       if (s === "waiting" && configRef.current === null) return;
 
+      setPartnerSuspected(false);
       setPartnerDisconnected(false);
 
       // Resume timer with authoritative DB timestamp so both sides are in sync
@@ -1067,8 +1096,9 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
     if (!realtimeState.isConnected && inMonitoredPhase && hasRealPartner) return "self_reconnecting";
     if (partnerDisconnected && inMonitoredPhase) return "partner_disconnected";
+    if (partnerSuspected && inMonitoredPhase) return "partner_suspected";
     return "connected";
-  }, [isRestoringSession, realtimeState.isConnected, partnerDisconnected, status, config, partnerId, onlineUsers]);
+  }, [isRestoringSession, realtimeState.isConnected, partnerDisconnected, partnerSuspected, status, config, partnerId, onlineUsers]);
 
   const isSolo = partnerId === "__solo__";
 

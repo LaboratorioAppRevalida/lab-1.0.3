@@ -1,5 +1,5 @@
 import { motion, AnimatePresence } from "framer-motion";
-import { WifiOff, RefreshCw, AlertTriangle, Clock } from "lucide-react";
+import { WifiOff, RefreshCw, AlertTriangle, Clock, Wifi } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ConnectionState } from "@/contexts/TrainingContext";
 
@@ -13,7 +13,7 @@ interface ConnectionBannerProps {
   onAbandon?: () => void;
 }
 
-type BannerTone = "amber" | "blue" | "violet";
+type BannerTone = "amber" | "yellow" | "blue" | "violet";
 
 interface BannerConfig {
   icon: React.ReactNode;
@@ -23,9 +23,15 @@ interface BannerConfig {
 }
 
 const configs: Record<Exclude<ConnectionState, "connected">, BannerConfig> = {
+  partner_suspected: {
+    icon: <Wifi className="w-4 h-4 opacity-60" />,
+    title: "Reconectando parceiro…",
+    desc: (name) => `Aguardando ${name} restabelecer a conexão. O cronômetro segue normalmente.`,
+    tone: "yellow",
+  },
   partner_disconnected: {
     icon: <WifiOff className="w-4 h-4" />,
-    title: "Parceiro desconectou",
+    title: "Sessão pausada — aguardando reconexão",
     desc: (name, cd) =>
       cd > 0
         ? `Aguardando ${name} reconectar… ${formatSecs(cd)}`
@@ -47,6 +53,8 @@ const configs: Record<Exclude<ConnectionState, "connected">, BannerConfig> = {
 };
 
 const toneWrapper: Record<BannerTone, string> = {
+  yellow:
+    "border-yellow-300/40 bg-yellow-400/10 text-yellow-800 dark:text-yellow-200",
   amber:
     "border-amber-300/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
   blue: "border-blue-300/40 bg-blue-500/10 text-blue-800 dark:text-blue-200",
@@ -55,6 +63,7 @@ const toneWrapper: Record<BannerTone, string> = {
 };
 
 const toneIcon: Record<BannerTone, string> = {
+  yellow: "bg-yellow-400/15 text-yellow-700 dark:text-yellow-200",
   amber: "bg-amber-500/15 text-amber-700 dark:text-amber-200",
   blue: "bg-blue-500/15 text-blue-700 dark:text-blue-200",
   violet: "bg-violet-500/15 text-violet-700 dark:text-violet-200",
