@@ -16,7 +16,8 @@ export function StationTimer() {
   const pct = total > 0 ? Math.max(0, Math.min(100, (remainingSec / total) * 100)) : 0;
 
   const running = status === "running";
-  const frozen = partnerDisconnected && running;
+  const manualPaused = status === "paused_manual";
+  const frozen = (partnerDisconnected && running) || manualPaused;
 
   // Visual urgency tiers — only active when running and not frozen
   const critical = running && !frozen && remainingSec <= 15;
@@ -71,7 +72,9 @@ export function StationTimer() {
     : "border-border/60";
 
   // Sublabel below the clock digits
-  const subLabel = frozen
+  const subLabel = manualPaused
+    ? "Pausado"
+    : frozen
     ? "Pausado"
     : status === "ended"
     ? "Encerrada"

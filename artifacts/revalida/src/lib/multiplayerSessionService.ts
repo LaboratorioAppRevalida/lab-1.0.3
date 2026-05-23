@@ -10,6 +10,7 @@ export type MultiplayerSessionStatus =
   | "waiting_start"
   | "running"
   | "paused_disconnect"
+  | "paused_manual"
   | "finished"
   | "abandoned";
 
@@ -47,6 +48,7 @@ const ACTIVE_STATUSES: MultiplayerSessionStatus[] = [
   "waiting_start",
   "running",
   "paused_disconnect",
+  "paused_manual",
 ];
 
 const ORPHAN_MINUTES = 30;
@@ -211,6 +213,38 @@ export async function abandonMultiplayerSession(sessionId: string): Promise<void
     current_phase: "abandoned",
     ended_at: new Date().toISOString(),
   });
+}
+
+/**
+ * Pause a running session (manual or due to disconnect).
+ * Saves the authoritative remaining time so both sides recover without drift.
+ */
+export async function pauseSession(
+  sessionId: string,
+  remainingSeconds: number,
+  mode: "paused_manual" | "paused_disconnect",
+): Promise<boolean> {
+  return updateMultiplayerSession(sessionId, {
+    status: mode,
+    current_phase: mode,
+    timer_remaining_seconds: Math.max(0, Math.round(remainingSeconds)),
+    timer_started_at: null,
+  });
+}
+
+/**
+ * Resume a paused session.
+ * Sets timer_started_at = now() so both sides dead-reckon from the same origin.
+ * Returns the ISO timestamp used, or null on failure.
+ */
+export async function resumeSession(sessionId: string): Promise<string | null> {
+  const now = new Date().toISOString();
+  const ok = await updateMultiplayerSession(sessionId, {
+    status: "running",
+    current_phase: "running",
+    timer_started_at: now,
+  });
+  return ok ? now : null;
 }
 
 /**

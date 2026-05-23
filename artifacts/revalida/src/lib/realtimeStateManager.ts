@@ -69,7 +69,9 @@ export type RealtimeEventType =
   | "ROLE_SELECTED"
   | "SESSION_CONFIG_UPDATED"
   | "IMPRESSO_LIBERADO"
-  | "PEP_MARK";
+  | "PEP_MARK"
+  | "TIMER_PAUSE"
+  | "TIMER_RESUME";
 
 export type RealtimeEvent = {
   id?: string;
@@ -147,6 +149,8 @@ export class RealtimeStateManager {
   private _onPepMarkCb: ((pepId: string, resposta: string) => void) | null = null;
   private _onPartnerDisconnectedCb: (() => void) | null = null;
   private _onPartnerReconnectedCb: (() => void) | null = null;
+  private _onTimerPausedCb: ((remaining: number, pausedByUserId?: string) => void) | null = null;
+  private _onTimerResumedCb: ((startedAt: number, remaining: number) => void) | null = null;
 
   // Debounce partner disconnect to ignore transient presence leave/join events
   // (e.g. Supabase fires leave+join when a user calls track() to update their status)
@@ -419,6 +423,8 @@ export class RealtimeStateManager {
       case "IMPRESSO_LIBERADO":      this._onImpressoLiberadoEvent(e); break;
       case "SESSION_END":            this._onSessionEndEvent(e); break;
       case "PEP_MARK":               this._onPepMarkEvent(e); break;
+      case "TIMER_PAUSE":            this._onTimerPauseEvent(e); break;
+      case "TIMER_RESUME":           this._onTimerResumeEvent(e); break;
     }
   }
 
@@ -818,6 +824,58 @@ export class RealtimeStateManager {
 
   /** Parceiro voltou ao canal de presença após desconexão. */
   onPartnerReconnected(cb: () => void) { this._onPartnerReconnectedCb = cb; }
+
+  // ── Timer pause / resume broadcasts ─────────────────────────────────────────
+
+  /**
+   * Broadcasts a timer pause to the partner.
+   * @param remaining       Authoritative remaining seconds at pause time.
+   * @param pausedByUserId  Who triggered the pause (omitted for disconnect-pauses).
+   */
+  broadcastTimerPause(remaining: number, pausedByUserId?: string) {
+    this._broadcast({
+      type: "TIMER_PAUSE",
+      target_id: this._state.session.partnerId ?? undefined,
+      payload: { remaining, pausedByUserId: pausedByUserId ?? null },
+    });
+  }
+
+  /**
+   * Broadcasts a timer resume to the partner.
+   * @param startedAt  Authoritative epoch-ms of the new timer origin.
+   * @param remaining  The remaining-seconds base at that origin.
+   */
+  broadcastTimerResume(startedAt: number, remaining: number) {
+    this._broadcast({
+      type: "TIMER_RESUME",
+      target_id: this._state.session.partnerId ?? undefined,
+      payload: { startedAt, remaining },
+    });
+  }
+
+  private _onTimerPauseEvent(e: RealtimeEvent) {
+    const remaining = e.payload?.remaining as number | undefined;
+    const pausedByUserId = e.payload?.pausedByUserId as string | undefined;
+    if (remaining === undefined) return;
+    this._onTimerPausedCb?.(remaining, pausedByUserId ?? undefined);
+  }
+
+  private _onTimerResumeEvent(e: RealtimeEvent) {
+    const startedAt = e.payload?.startedAt as number | undefined;
+    const remaining = e.payload?.remaining as number | undefined;
+    if (startedAt === undefined || remaining === undefined) return;
+    this._onTimerResumedCb?.(startedAt, remaining);
+  }
+
+  /** Partner paused the timer — freeze locally at the provided remaining. */
+  onTimerPaused(cb: (remaining: number, pausedByUserId?: string) => void) {
+    this._onTimerPausedCb = cb;
+  }
+
+  /** Partner resumed the timer — start dead-reckoning from the provided origin. */
+  onTimerResumed(cb: (startedAt: number, remaining: number) => void) {
+    this._onTimerResumedCb = cb;
+  }
 
   // ── Heartbeat helpers ───────────────────────────────────────────────────────
 

@@ -19,6 +19,8 @@ import {
   Trophy,
   PartyPopper,
   Star,
+  PauseCircle,
+  PlayCircle,
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { useAuth } from "@/contexts/AuthContext";
@@ -71,6 +73,9 @@ export default function Estacao() {
     partnerDisconnected,
     remainingSec,
     isSolo,
+    pauseStation,
+    resumeStation,
+    pausedByName,
   } = useTraining();
   const { user } = useAuth();
   const userId = user?.id ?? null;
@@ -292,6 +297,32 @@ export default function Estacao() {
             )}
           </button>
 
+          {/* Pause / Resume — multiplayer only, not solo, not ended */}
+          {!ended && !isSolo && (status === "running" || status === "paused_manual") && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={status === "running" ? pauseStation : resumeStation}
+              className={`rounded-xl ${
+                status === "paused_manual"
+                  ? "border-blue-300/60 text-blue-600 dark:text-blue-300 hover:bg-blue-500/10"
+                  : "border-amber-300/60 text-amber-600 dark:text-amber-300 hover:bg-amber-500/10"
+              }`}
+            >
+              {status === "paused_manual" ? (
+                <>
+                  <PlayCircle className="w-4 h-4 sm:mr-1.5" />
+                  <span className="hidden sm:inline">Retomar</span>
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="w-4 h-4 sm:mr-1.5" />
+                  <span className="hidden sm:inline">Pausar</span>
+                </>
+              )}
+            </Button>
+          )}
+
           {!ended && (
             <Button
               variant="outline"
@@ -319,6 +350,39 @@ export default function Estacao() {
             }}
           />
         )}
+        {/* MANUAL PAUSE BANNER */}
+        <AnimatePresence>
+          {status === "paused_manual" && (
+            <motion.div
+              key="paused-banner"
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="mb-4 rounded-2xl backdrop-blur-md border border-blue-300/40 bg-blue-500/10 p-4 sm:p-5 flex items-center gap-3"
+            >
+              <div className="w-10 h-10 rounded-xl bg-blue-500/20 text-blue-600 dark:text-blue-300 flex items-center justify-center shrink-0">
+                <PauseCircle className="w-5 h-5" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h3 className="font-bold text-blue-800 dark:text-blue-200">
+                  {pausedByName ? `${pausedByName} pausou a estação` : "Estação pausada"}
+                </h3>
+                <p className="text-sm text-blue-700/80 dark:text-blue-200/80 leading-snug">
+                  O cronômetro está congelado. Clique em Retomar para continuar.
+                </p>
+              </div>
+              <Button
+                size="sm"
+                onClick={resumeStation}
+                className="rounded-xl bg-blue-600 hover:bg-blue-700 text-white shrink-0"
+              >
+                <PlayCircle className="w-4 h-4 mr-1.5" />
+                Retomar
+              </Button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* ENDED BANNER */}
         <AnimatePresence>
           {ended && (

@@ -23,6 +23,8 @@ import {
   finishMultiplayerSession,
   abandonMultiplayerSession,
   cleanupOrphanSessions,
+  pauseSession,
+  resumeSession,
 } from "@/lib/multiplayerSessionService";
 import { fetchProfile } from "@/lib/profileService";
 import { trackEvent } from "@/lib/analyticsService";
@@ -41,6 +43,7 @@ export type SessionStatus =
   | "config"
   | "waiting"
   | "running"
+  | "paused_manual"
   | "ended";
 
 export type ConnectionState =
@@ -108,6 +111,11 @@ type TrainingState = {
   /** Rota para qual o app deve navegar após recovery automático. */
   recoveryRoute: string | null;
   clearRecoveryRoute: () => void;
+
+  /** Manual pause/resume (multiplayer only) */
+  pauseStation: () => void;
+  resumeStation: () => void;
+  pausedByName: string | null;
 
   /** Modo solo (sem parceiro) */
   isSolo: boolean;
@@ -183,7 +191,8 @@ function phaseToRoute(
     case "configuring_station": return myRole === "paciente" ? "/treino/config" : "/treino/espera";
     case "waiting_start": return "/treino/espera";
     case "running":
-    case "paused_disconnect": return "/treino/estacao";
+    case "paused_disconnect":
+    case "paused_manual": return "/treino/estacao";
     default: return null;
   }
 }
@@ -316,6 +325,7 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const [disconnectCountdown, setDisconnectCountdown] = useState(0);
   const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [recoveryRoute, setRecoveryRoute] = useState<string | null>(null);
+  const [pausedByName, setPausedByName] = useState<string | null>(null);
 
   // ── Refs (always current, safe in stale closures) ──
   const configRef = useRef<StationConfig | null>(null);
@@ -349,6 +359,11 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const mockInviteTimerRef = useRef<number | null>(null);
   const disconnectTimerRef = useRef<number | null>(null);
   const guestSessionPollRef = useRef<number | null>(null);
+  /**
+   * Dead-reckoning base for the authoritative countdown.
+   * remaining = remainingBase - floor((now - startedAt) / 1000)
+   */
+  const timerBaseRef = useRef<{ startedAt: number; remainingBase: number } | null>(null);
 
   const clearSimulatedPacienteTimer = () => {
     if (simulatedPacienteTimerRef.current) {
@@ -384,7 +399,13 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const startTimerAt = useCallback(
     (
       startedAtTs: number,
-      opts?: { durationMin?: number; preserveSessionState?: boolean },
+      opts?: {
+        durationMin?: number;
+        preserveSessionState?: boolean;
+        /** Authoritative remaining-seconds base. When provided, overrides the
+         *  elapsed-from-zero calculation. Used during resume-from-pause recovery. */
+        remainingBase?: number;
+      },
     ) => {
       const cfg = configRef.current;
       const r = roleRef.current;
@@ -392,18 +413,27 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       if (!durationMin) return;
 
       const totalSec = durationMin * 60;
-      // Calcular tempo restante autoritativo a partir do timestamp real de início
+      // Authoritative remaining: use provided base or derive from elapsed time
       const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAtTs) / 1000));
-      const remaining = Math.max(0, totalSec - elapsedSec);
+      const remaining = opts?.remainingBase !== undefined
+        ? Math.max(0, opts.remainingBase - elapsedSec)
+        : Math.max(0, totalSec - elapsedSec);
 
-      // Edge case: o timer já expirou durante o gap de recovery (ex: refresh demorado)
+      // Edge case: timer already expired during recovery gap
       if (remaining === 0) {
         setRemainingSec(0);
         setStartedAt(startedAtTs);
+        timerBaseRef.current = null;
         setStatus("ended");
         setEndedAt(Date.now());
         return;
       }
+
+      // Anchor for dead-reckoning — elapsed is re-computed each tick
+      timerBaseRef.current = {
+        startedAt: startedAtTs,
+        remainingBase: opts?.remainingBase ?? totalSec,
+      };
 
       setRemainingSec(remaining);
       setStartedAt(startedAtTs);
@@ -417,17 +447,19 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
       if (tickRef.current) window.clearInterval(tickRef.current);
       tickRef.current = window.setInterval(() => {
-        setRemainingSec((prev) => {
-          if (prev <= 1) {
-            if (tickRef.current) window.clearInterval(tickRef.current);
-            tickRef.current = null;
-            setStatus("ended");
-            setEndedAt(Date.now());
-            clearSimulatedMedicoMarks();
-            return 0;
-          }
-          return prev - 1;
-        });
+        const base = timerBaseRef.current;
+        if (!base) return;
+        const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+        const rem = Math.max(0, base.remainingBase - elapsed);
+        setRemainingSec(rem);
+        if (rem === 0) {
+          if (tickRef.current) window.clearInterval(tickRef.current);
+          tickRef.current = null;
+          timerBaseRef.current = null;
+          setStatus("ended");
+          setEndedAt(Date.now());
+          clearSimulatedMedicoMarks();
+        }
       }, 1000);
 
       // Simulated PEP marks — only for mock multiplayer, skipped on recovery
@@ -560,15 +592,29 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
           case "running":
           case "paused_disconnect":
             if (session.timer_started_at && session.duration_minutes) {
-              // Passa durationMin explicitamente porque setConfig() ainda não foi
-              // commitado pelo React neste ponto (configRef.current ainda é null).
-              // preserveSessionState evita reset de impressos/pep já em andamento.
+              // timer_remaining_seconds is the authoritative base from DB.
+              // If null (legacy rows), fall back to full-duration calculation.
+              const remainingBase = session.timer_remaining_seconds
+                ? (session.timer_remaining_seconds as number)
+                : undefined;
               startTimerAtRef.current(new Date(session.timer_started_at).getTime(), {
                 durationMin: session.duration_minutes as number,
                 preserveSessionState: true,
+                remainingBase,
               });
             } else {
               setStatus("running");
+            }
+            break;
+          case "paused_manual":
+            // Restore frozen timer — no interval started, timer stays paused
+            if (session.duration_minutes) {
+              const rem = session.timer_remaining_seconds
+                ? (session.timer_remaining_seconds as number)
+                : (session.duration_minutes as number) * 60;
+              setRemainingSec(rem);
+              timerBaseRef.current = null;
+              setStatus("paused_manual");
             }
             break;
           default:
@@ -765,21 +811,29 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
       setPartnerDisconnected(true);
 
-      // Freeze timer during partner disconnect
+      // Compute authoritative remaining via dead-reckoning before stopping the interval
+      let frozenRemaining = remainingSecRef.current;
+      if (s === "running" && timerBaseRef.current) {
+        const base = timerBaseRef.current;
+        const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+        frozenRemaining = Math.max(0, base.remainingBase - elapsed);
+      }
+
+      // Freeze interval
       if (s === "running" && tickRef.current) {
         window.clearInterval(tickRef.current);
         tickRef.current = null;
       }
+      // Freeze dead-reckoning origin so both sides stay in sync
+      timerBaseRef.current = null;
+      setRemainingSec(frozenRemaining);
 
-      // Only persist disconnect to DB when the timer was running (not during
-      // role-select / config phases) — avoids corrupting session phase state.
+      // Persist disconnect + authoritative remaining to DB
       const sid = activeSessionIdRef.current;
       if (sid && s === "running") {
-        updateMultiplayerSession(sid, {
-          status: "paused_disconnect",
-          current_phase: "paused_disconnect",
-          timer_remaining_seconds: remainingSecRef.current,
-        });
+        pauseSession(sid, frozenRemaining, "paused_disconnect");
+        // Broadcast frozen remaining to the partner so their side also freezes
+        manager.broadcastTimerPause(frozenRemaining);
       }
 
       toast.warning(
@@ -801,30 +855,37 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
       setPartnerDisconnected(false);
 
-      // Resume timer if session was running
-      if (s === "running" && remainingSecRef.current > 0) {
-        if (tickRef.current) window.clearInterval(tickRef.current);
-        tickRef.current = window.setInterval(() => {
-          setRemainingSec((prev) => {
-            if (prev <= 1) {
+      // Resume timer with authoritative DB timestamp so both sides are in sync
+      const sid = activeSessionIdRef.current;
+      if (sid && s === "running" && remainingSecRef.current > 0) {
+        resumeSession(sid).then((newStartedAtISO) => {
+          if (!newStartedAtISO) return;
+          const newStartedAt = new Date(newStartedAtISO).getTime();
+          const remaining = remainingSecRef.current;
+
+          // Re-anchor dead-reckoning base
+          timerBaseRef.current = { startedAt: newStartedAt, remainingBase: remaining };
+
+          // Start dead-reckoning interval
+          if (tickRef.current) window.clearInterval(tickRef.current);
+          tickRef.current = window.setInterval(() => {
+            const base = timerBaseRef.current;
+            if (!base) return;
+            const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+            const rem = Math.max(0, base.remainingBase - elapsed);
+            setRemainingSec(rem);
+            if (rem === 0) {
               if (tickRef.current) window.clearInterval(tickRef.current);
               tickRef.current = null;
+              timerBaseRef.current = null;
               setStatus("ended");
               setEndedAt(Date.now());
               clearSimulatedMedicoMarks();
-              return 0;
             }
-            return prev - 1;
-          });
-        }, 1000);
-      }
+          }, 1000);
 
-      // Restore running status in DB
-      const sid = activeSessionIdRef.current;
-      if (sid && s === "running") {
-        updateMultiplayerSession(sid, {
-          status: "running",
-          current_phase: "running",
+          // Broadcast authoritative resume origin to the partner
+          manager.broadcastTimerResume(newStartedAt, remaining);
         });
       }
 
@@ -833,6 +894,45 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       if (uid) {
         trackEvent(uid, "session_reconnected", s ?? undefined, { session_id: sid ?? undefined });
       }
+    });
+
+    // Partner broadcast-paused the timer (manual pause from partner side)
+    manager.onTimerPaused((remaining, pausedByUserId) => {
+      if (isRestoringSessionRef.current) return;
+      if (tickRef.current) {
+        window.clearInterval(tickRef.current);
+        tickRef.current = null;
+      }
+      timerBaseRef.current = null;
+      setRemainingSec(remaining);
+      setStatus("paused_manual");
+      // Show who paused: if the sender is the partner, use their name
+      if (pausedByUserId && pausedByUserId !== userIdRef.current) {
+        setPausedByName(partnerNameRef.current);
+      }
+    });
+
+    // Partner broadcast-resumed the timer (e.g. reconnect from their side)
+    manager.onTimerResumed((startedAt, remaining) => {
+      if (isRestoringSessionRef.current) return;
+      timerBaseRef.current = { startedAt, remainingBase: remaining };
+      if (tickRef.current) window.clearInterval(tickRef.current);
+      tickRef.current = window.setInterval(() => {
+        const base = timerBaseRef.current;
+        if (!base) return;
+        const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+        const rem = Math.max(0, base.remainingBase - elapsed);
+        setRemainingSec(rem);
+        if (rem === 0) {
+          if (tickRef.current) window.clearInterval(tickRef.current);
+          tickRef.current = null;
+          timerBaseRef.current = null;
+          setStatus("ended");
+          setEndedAt(Date.now());
+          clearSimulatedMedicoMarks();
+        }
+      }, 1000);
+      setStatus("running");
     });
   }, [manager]);
 
@@ -1091,11 +1191,13 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       // Persist running phase in DB with authoritative timer_started_at
       const sid = activeSessionIdRef.current;
       if (sid) {
+        const totalSec = (cfg.tempoMin as number) * 60;
         updateMultiplayerSession(sid, {
           status: "running",
           current_phase: "running",
           timer_started_at: new Date(ts).toISOString(),
           started_at: new Date(ts).toISOString(),
+          timer_remaining_seconds: totalSec,
         });
       }
     } else {
@@ -1218,23 +1320,27 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
     setPartnerDisconnected(false);
 
     const ts = Date.now();
-    setRemainingSec(tempoMin * 60);
+    const totalSec = tempoMin * 60;
+    timerBaseRef.current = { startedAt: ts, remainingBase: totalSec };
+    setRemainingSec(totalSec);
     setStartedAt(ts);
     setStatus("running");
     manager.setStatus("in_session");
 
     tickRef.current = window.setInterval(() => {
-      setRemainingSec((prev) => {
-        if (prev <= 1) {
-          if (tickRef.current) window.clearInterval(tickRef.current);
-          tickRef.current = null;
-          setStatus("ended");
-          setEndedAt(Date.now());
-          clearSimulatedMedicoMarks();
-          return 0;
-        }
-        return prev - 1;
-      });
+      const base = timerBaseRef.current;
+      if (!base) return;
+      const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+      const rem = Math.max(0, base.remainingBase - elapsed);
+      setRemainingSec(rem);
+      if (rem === 0) {
+        if (tickRef.current) window.clearInterval(tickRef.current);
+        tickRef.current = null;
+        timerBaseRef.current = null;
+        setStatus("ended");
+        setEndedAt(Date.now());
+        clearSimulatedMedicoMarks();
+      }
     }, 1000);
 
     if (chosenRole === "medico" && cl.pepBlocks.length > 0) {
@@ -1252,6 +1358,82 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
     return true;
   };
+
+  // ── Manual pause / resume (multiplayer only) ──────────────────────────────
+
+  const pauseStation = useCallback(() => {
+    const s = statusRef.current;
+    if (s !== "running") return;
+    if (!isRealPartnerId(partnerIdRef.current)) return;
+
+    // Compute authoritative remaining via dead-reckoning before stopping interval
+    let frozenRemaining = remainingSecRef.current;
+    if (timerBaseRef.current) {
+      const base = timerBaseRef.current;
+      const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+      frozenRemaining = Math.max(0, base.remainingBase - elapsed);
+    }
+
+    // Stop interval and freeze base
+    if (tickRef.current) {
+      window.clearInterval(tickRef.current);
+      tickRef.current = null;
+    }
+    timerBaseRef.current = null;
+    setRemainingSec(frozenRemaining);
+    setStatus("paused_manual");
+    setPausedByName(null); // self-paused
+
+    // Persist + broadcast
+    const sid = activeSessionIdRef.current;
+    if (sid) {
+      pauseSession(sid, frozenRemaining, "paused_manual");
+      manager.broadcastTimerPause(frozenRemaining, userIdRef.current ?? undefined);
+    }
+  }, [manager]);
+
+  const resumeStation = useCallback(() => {
+    const s = statusRef.current;
+    if (s !== "paused_manual") return;
+    if (!isRealPartnerId(partnerIdRef.current)) return;
+
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const remaining = remainingSecRef.current;
+    if (remaining <= 0) return;
+
+    resumeSession(sid).then((newStartedAtISO) => {
+      if (!newStartedAtISO) return;
+      const newStartedAt = new Date(newStartedAtISO).getTime();
+
+      // Re-anchor dead-reckoning
+      timerBaseRef.current = { startedAt: newStartedAt, remainingBase: remaining };
+
+      // Start interval
+      if (tickRef.current) window.clearInterval(tickRef.current);
+      tickRef.current = window.setInterval(() => {
+        const base = timerBaseRef.current;
+        if (!base) return;
+        const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+        const rem = Math.max(0, base.remainingBase - elapsed);
+        setRemainingSec(rem);
+        if (rem === 0) {
+          if (tickRef.current) window.clearInterval(tickRef.current);
+          tickRef.current = null;
+          timerBaseRef.current = null;
+          setStatus("ended");
+          setEndedAt(Date.now());
+          clearSimulatedMedicoMarks();
+        }
+      }, 1000);
+
+      setStatus("running");
+      setPausedByName(null);
+
+      // Broadcast authoritative resume to partner
+      manager.broadcastTimerResume(newStartedAt, remaining);
+    });
+  }, [manager]);
 
   // ── Solo mode actions ─────────────────────────────────────────────────────
 
@@ -1396,6 +1578,9 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       exitTraining,
       repeatStation,
       getActiveChecklist,
+      pauseStation,
+      resumeStation,
+      pausedByName,
     }),
     [
       users,
@@ -1426,6 +1611,9 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       recoveryRoute,
       clearRecoveryRoute,
       isSolo,
+      pauseStation,
+      resumeStation,
+      pausedByName,
     ],
   );
 
