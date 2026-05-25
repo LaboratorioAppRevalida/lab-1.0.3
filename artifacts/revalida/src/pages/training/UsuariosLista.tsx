@@ -336,7 +336,7 @@ export default function UsuariosLista() {
 
                 {/* Favoritar */}
                 <button
-                  onClick={() => toggleFavorito(u.id)}
+                  onClick={(e) => { e.stopPropagation(); toggleFavorito(u.id); }}
                   aria-label="Favoritar"
                   className={`shrink-0 p-2 rounded-lg transition-colors ${
                     u.favorito
@@ -349,7 +349,7 @@ export default function UsuariosLista() {
 
                 {/* Convidar */}
                 <button
-                  onClick={() => sendInvite(u.id)}
+                  onClick={(e) => { e.stopPropagation(); sendInvite(u.id); }}
                   disabled={inviteDisabled}
                   aria-label={
                     !u.online ? "Offline" :

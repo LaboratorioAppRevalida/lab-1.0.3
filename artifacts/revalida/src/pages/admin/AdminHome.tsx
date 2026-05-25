@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { ClipboardList, BookOpen, Newspaper, Settings, Activity, ArrowRight, Users } from "lucide-react";
+import { ClipboardList, BookOpen, Newspaper, Settings, Activity, ArrowRight, Users, Medal } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { useLocation } from "wouter";
 
@@ -51,6 +51,15 @@ export default function AdminHome() {
       colorClass: "border-orange-500",
       iconColor: "text-orange-500",
       action: () => setLocation("/admin/usuarios")
+    },
+    {
+      title: "Gamificação",
+      subtitle: "Missões, níveis, títulos e eventos",
+      icon: Medal,
+      color: "rose",
+      colorClass: "border-rose-500",
+      iconColor: "text-rose-500",
+      action: () => setLocation("/admin/gamificacao")
     },
     {
       title: "Configurações",

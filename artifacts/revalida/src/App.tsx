@@ -33,6 +33,7 @@ import RedefinirSenha from "@/pages/RedefinirSenha";
 import Observabilidade from "@/pages/admin/Observabilidade";
 import UsuariosAdmin from "@/pages/admin/UsuariosAdmin";
 import AdminSettings from "@/pages/admin/AdminSettings";
+import AdminGamificacao from "@/pages/admin/AdminGamificacao";
 import Resumos from "@/pages/Resumos";
 import Notas from "@/pages/Notas";
 import Plano from "@/pages/Plano";
@@ -319,6 +320,14 @@ function Router() {
         <AdminRoute>
           <AppShell>
             <UsuariosAdmin />
+          </AppShell>
+        </AdminRoute>
+      </Route>
+
+      <Route path="/admin/gamificacao">
+        <AdminRoute>
+          <AppShell>
+            <AdminGamificacao />
           </AppShell>
         </AdminRoute>
       </Route>
